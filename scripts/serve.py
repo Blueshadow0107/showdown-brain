@@ -19,6 +19,7 @@ import json
 import os
 import pathlib
 import sys
+import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
@@ -50,6 +51,8 @@ FFA_STANDING_FILE = ROOT / "data" / "ffa-standing"
 # Only these accounts get their friend requests auto-accepted (userids).
 FRIEND_ALLOW = {to_id_str(u) for u in
                 os.environ.get("SHOWDOWN_FRIENDS", "cyanidepopcorn").split(",") if u.strip()}
+_idle_env = os.environ.get("SHOWDOWN_IDLE_STOP_MIN", "").strip()
+IDLE_STOP_MIN = float(_idle_env) if _idle_env else (30.0 if MAIN else 0.0)
 
 
 def ffa_standing_env() -> bool:
@@ -102,7 +105,11 @@ class UniversalAgent(Player):
         )
         self._ffa_enabled = ffa_standing_requested()
         self._ffa_search_issued = False
+        self.last_activity = time.monotonic()
         self._hook_private_messages()
+
+    def touch_activity(self):
+        self.last_activity = time.monotonic()
 
     def _hook_private_messages(self):
         """poke-env 0.16 only logs PM text — there is no listener hook, so
@@ -131,6 +138,7 @@ class UniversalAgent(Player):
     async def _on_pm(self, sender: str, text: str):
         if to_id_str(sender) == to_id_str(self.username):
             return
+        self.touch_activity()
         if "sent you a friend request!" in text:
             if to_id_str(sender) in FRIEND_ALLOW:
                 await self.ps_client.send_message(
@@ -158,6 +166,7 @@ class UniversalAgent(Player):
         so both gates pass — but only for formats it actually plays."""
         challenger = split_message[2].strip()
         if challenger != self.username:
+            self.touch_activity()
             if len(split_message) >= 6 and split_message[5] in ADOPTABLE_FORMATS:
                 self._format = split_message[5]
                 await self._challenge_queue.put(challenger)
@@ -201,6 +210,7 @@ class UniversalAgent(Player):
         await handle_threaded_coroutines(_search(), self.ps_client.loop)
 
     def choose_move(self, battle):
+        self.touch_activity()
         if self._ffa is None:  # delegates not built yet — see __init__
             return self.choose_default_move()
         if isinstance(battle, FFABattle):
@@ -210,6 +220,7 @@ class UniversalAgent(Player):
         return self._singles.choose_move(battle)
 
     def teampreview(self, battle):
+        self.touch_activity()
         if self._ffa is None:
             return super().teampreview(battle)
         if isinstance(battle, FFABattle):
@@ -218,12 +229,25 @@ class UniversalAgent(Player):
 
 
 async def accept_loop(king: UniversalAgent):
-    while True:
-        try:
-            await king.accept_challenges(None, 1)
-        except Exception as e:
-            print(f"  accept failed (non-fatal): {e!r}", flush=True)
-            await asyncio.sleep(3)
+    """Accept every queued challenge as it arrives.
+
+    Not Player.accept_challenges: that waits for each accepted battle to
+    start (semaphore) and then to finish (_battle_count_queue.join) before
+    it takes the next challenge, so one accepted-but-never-started game
+    blocked every later invite. poke-env still caps live battles at
+    max_concurrent_battles when a battle is created."""
+    async def _run():
+        await king.ps_client.logged_in.wait()
+        while True:
+            try:
+                user = to_id_str(await king._challenge_queue.get())
+                await king.ps_client.accept_challenge(user, king.next_team)
+                print(f"  accepted challenge from {user} "
+                      f"(format {king._format})", flush=True)
+            except Exception as e:
+                print(f"  accept failed (non-fatal): {e!r}", flush=True)
+                await asyncio.sleep(3)
+    await handle_threaded_coroutines(_run(), king.ps_client.loop)
 
 
 async def ffa_watch(king: UniversalAgent):
@@ -265,24 +289,29 @@ async def main():
     where = "PS MAIN" if MAIN else "lobby"
     standing = "on (standing 4th — rm data/ffa-standing to stand down)" \
         if king._ffa_enabled else "off (PM 'ffa on' to queue)"
+    idle_note = f"idle stop {IDLE_STOP_MIN:g}m" if IDLE_STOP_MIN > 0 else "idle stop off"
     print(f"{king.username} is online ({where}) — accepting singles, doubles "
-          f"and FFA; ffa queue {standing}", flush=True)
+          f"and FFA; ffa queue {standing}; {idle_note}", flush=True)
     # A request sent while the bot was offline never arrives as a PM but is
     # still pending server-side; accepting a non-pending id is a harmless no-op.
     for friend in sorted(FRIEND_ALLOW):
         await king.ps_client.send_message(f"/friends accept {friend}")
-    asyncio.create_task(accept_loop(king))
-    asyncio.create_task(ffa_watch(king))
+    accept_task = asyncio.create_task(accept_loop(king))
+    ffa_task = asyncio.create_task(ffa_watch(king))
+    king.touch_activity()
     seen, started = set(), set()
     while True:
         for tag, b in king.battles.items():
             if tag not in started:
                 started.add(tag)
+                king.touch_activity()
+                print(f"{tag}: started", flush=True)
                 if MAIN:  # main randbats has no auto-timer
                     await king.ps_client.send_message("/timer on", room=tag)
             if tag in seen or not b.finished:
                 continue
             seen.add(tag)
+            king.touch_activity()
             dump_battle(b)  # every game becomes training data
             result = "WIN" if b.won else "LOSS" if b.lost else "TIE"
             if isinstance(b, FFABattle):
@@ -300,6 +329,22 @@ async def main():
                 print(f"  learned from {n} games", flush=True)
         except Exception as e:
             print(f"  learn failed (non-fatal): {e!r}", flush=True)
+        active_battles = sum(1 for b in king.battles.values() if not b.finished)
+        if active_battles > 0:
+            king.touch_activity()
+        elif IDLE_STOP_MIN > 0 and king._challenge_queue.empty():
+            idle_sec = time.monotonic() - king.last_activity
+            if idle_sec >= IDLE_STOP_MIN * 60:
+                idle_min = idle_sec / 60
+                idle_str = f"{idle_min:.0f}" if idle_min >= 1 else f"{idle_min:.1f}"
+                print(
+                    f"Idle for {idle_str} min with no active battles — shutting down cleanly",
+                    flush=True,
+                )
+                accept_task.cancel()
+                ffa_task.cancel()
+                await asyncio.gather(accept_task, ffa_task, return_exceptions=True)
+                sys.exit(0)
         await asyncio.sleep(2)
 
 

@@ -1,6 +1,6 @@
 {
- "rows": 201724,
- "personal_rows": 45358,
- "auc": 0.5919,
- "best_iter": 28
+ "rows": 234442,
+ "personal_rows": 78076,
+ "auc": 0.5992,
+ "best_iter": 7
 }
